@@ -992,6 +992,23 @@ export function expectedReply(a, playedMove) {
   return { state: next, reply };
 }
 
+/**
+ * A line of packed engine moves as the page's move objects, as far as it is
+ * legal from `state`. Learn mode replays these on the board.
+ */
+export function pvMoves(state, side, pv, max = 10) {
+  const out = [];
+  let st = state, s = side;
+  for (let i = 0; pv && i < pv.length && i < max; i++) {
+    const ui = matchUIMove(pv[i], getLegalMoves(st, s));
+    if (!ui) break;
+    out.push(ui);
+    st = makeMove(st, ui);
+    s = s === 'white' ? 'black' : 'white';
+  }
+  return out;
+}
+
 function readPV() {
   const out = [];
   for (let i = 0; i < pvLength[0] && i < 32; i++) {

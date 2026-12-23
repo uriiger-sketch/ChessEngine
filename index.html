@@ -24,6 +24,10 @@
     <div id="board"></div>
     <!-- Help mode draws its suggested moves here, over the squares -->
     <svg id="hint-layer" viewBox="0 0 800 800" aria-hidden="true"></svg>
+    <!-- Learn mode draws the reasons for a move here: arrows and rings -->
+    <svg id="coach-layer" viewBox="0 0 800 800" aria-hidden="true"></svg>
+    <!-- Shown while the board replays one of the coach's lines -->
+    <div id="preview-tag" hidden>Replay &middot; tap the board to return</div>
     <!-- AI thinking spinner (shown during engine search) -->
     <div id="thinking-overlay" hidden>
       <div class="spinner"></div>
@@ -42,6 +46,27 @@
 
     <!-- Help mode: the player's three best moves, matching the arrows -->
     <div id="hint-panel" aria-live="polite"></div>
+
+    <!-- Learn mode: the coach. A grade and the reason for it, a tab per line
+         (your move, the stronger move, the engine's reply), the reasons under
+         the open tab, and a stepper that replays the line on the board. -->
+    <div id="coach" hidden>
+      <div id="coach-head">
+        <span id="coach-grade" class="grade" hidden></span>
+        <span id="coach-text" aria-live="polite"></span>
+        <button id="coach-fold" hidden>&#9662;</button>
+      </div>
+      <div id="coach-tabs" role="tablist" aria-label="Lines"></div>
+      <ul id="coach-items"></ul>
+      <div id="coach-stepper" hidden>
+        <button class="step-btn" id="step-first" aria-label="Start of the line">&#9198;</button>
+        <button class="step-btn" id="step-prev" aria-label="Previous move">&#9664;</button>
+        <span id="step-label"></span>
+        <button class="step-btn" id="step-next" aria-label="Next move">&#9654;</button>
+        <button class="step-btn" id="step-live" hidden>Game</button>
+      </div>
+      <div id="coach-tip" hidden></div>
+    </div>
 
     <div id="captured-wrap"></div>
 
@@ -62,7 +87,7 @@
     </div>
 
     <!-- Color selection -->
-    <div class="btn-row">
+    <div class="btn-row" id="colour-row">
       <button class="ctrl-btn active" id="play-white-btn">Play White</button>
       <button class="ctrl-btn" id="play-black-btn">Play Black</button>
     </div>
@@ -84,7 +109,7 @@
     <div id="mode-caption"></div>
 
     <div id="footer">
-      <div id="version">v2.6</div>
+      <div id="version">v2.8</div>
       <div id="credit">credit: igeru</div>
     </div>
   </div>

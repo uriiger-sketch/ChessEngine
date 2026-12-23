@@ -65,3 +65,15 @@ export function bookMove(state, side, gamePly, rand = Math.random) {
     m.from[0] === fr && m.from[1] === fc && m.to[0] === tr && m.to[1] === tc &&
     (!promo || Math.abs(m.piece) === promo)) || null;
 }
+
+/** True when masters played `mv` from this position often enough to be in the book. */
+export function inBook(state, side, mv, gamePly) {
+  if (!book || gamePly >= book.maxPly) return false;
+  const entry = book.pos[keyOf(state, side)];
+  if (!entry) return false;
+  const promo = mv.promotion ? ' nbrq'[Math.abs(mv.piece)] : '';
+  const uci = String.fromCharCode(97 + mv.from[1]) + (8 - mv.from[0]) +
+              String.fromCharCode(97 + mv.to[1]) + (8 - mv.to[0]) + promo;
+  const total = entry.reduce((t, e) => t + e[1], 0);
+  return entry.some(([u, n]) => u === uci && n >= Math.max(2, total * 0.06));
+}

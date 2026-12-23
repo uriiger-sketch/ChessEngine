@@ -8,7 +8,12 @@ import {
 import { loadModel, isReady as nnIsReady, lastError as nnError } from './neural.js';
 import { searchBestMove, searchNetworkMove, createAnalysis, analyseStep, resetEngine, zobristOf, staticEvalOf } from './engine.js';
 import { APP_VERSION } from './version.js';
-import { loadBook, bookMove, openingName } from './book.js';
+import { loadBook, bookMove, openingName, inBook } from './book.js';
+import {
+  toSAN, reviewMove, explainReply, describeMove, walkLine, uciToMoves,
+  unsafeMoves, inspectPiece
+} from './explain.js';
+import { runReview } from './review.js';
 
 // ── State ──────────────────────────────────────────────────────────────────
 let gameState     = null;
@@ -45,7 +50,9 @@ let searchedEval  = null;
 
 // ── Modes ──────────────────────────────────────────────────────────────────
 //   play   just the game
-//   learn  adds Back: return to the start of your last turn and play again
+//   learn  a coach: every move is graded and explained, with the reasons
+//          drawn on the board and the lines replayable step by step; plus
+//          Back, to return to the start of your last turn and play again
 //   help   Back as well, plus the engine's three best moves on your turn
 //
 // Modes can be switched at any point in a game; nothing restarts. Back is
@@ -54,7 +61,7 @@ let searchedEval  = null;
 const MODES = ['play', 'learn', 'help'];
 const MODE_CAPTIONS = {
   play:  'Just you and the engine.',
-  learn: 'Back returns you to the start of your last turn.',
+  learn: 'Every move explained. Tap a reason to see it on the board.',
   help:  'Your three best moves, refined for your first minute until you move.',
 };
 let mode          = loadMode();
@@ -95,6 +102,21 @@ let hintTurnStart  = 0;
 let hintTicker     = null;
 let hintsDrawn     = 0;       // how many of `hints` have arrows on the board
 
+// ── Learn mode state ───────────────────────────────────────────────────────
+// `coach` holds what is known about the last exchange of moves: the review of
+// the player's move (grade, reasons, the stronger move) and the explanation of
+// the engine's reply. `coach.view` is what the board is being asked to show:
+// one section's line at one step, optionally with one reason's marks. When
+// that position is not the one in the game, the board is in replay — it draws
+// the line's position instead, and a tap on it returns to the game.
+let coach          = null;
+let reviewReqId    = 0;
+let inspect        = null;    // an enemy piece being looked at: {text, arrows, squares}
+let coachCollapsed = false;
+let lastAIInfo     = null;    // search info for the engine move being applied
+const REVIEW_MS    = 1600;    // thinking time for a review that was not prepared
+const WEAK_GRADES  = ['inaccuracy', 'mistake', 'blunder'];
+
 // ── DOM References ─────────────────────────────────────────────────────────
 const boardEl      = document.getElementById('board');
 const hintLayer    = document.getElementById('hint-layer');
@@ -115,6 +137,18 @@ const confirmTitle = document.getElementById('confirm-title');
 const confirmSub   = document.getElementById('confirm-sub');
 const confirmYes   = document.getElementById('confirm-yes');
 const confirmNo    = document.getElementById('confirm-no');
+const coachEl      = document.getElementById('coach');
+const coachLayer   = document.getElementById('coach-layer');
+const coachGrade   = document.getElementById('coach-grade');
+const coachText    = document.getElementById('coach-text');
+const coachTabs    = document.getElementById('coach-tabs');
+const coachItems   = document.getElementById('coach-items');
+const coachTip     = document.getElementById('coach-tip');
+const coachFold    = document.getElementById('coach-fold');
+const stepperEl    = document.getElementById('coach-stepper');
+const stepLabel    = document.getElementById('step-label');
+const stepLive     = document.getElementById('step-live');
+const previewTag   = document.getElementById('preview-tag');
 
 // ── Search Workers ─────────────────────────────────────────────────────────
 // The engine runs in a Web Worker so a multi-second search never freezes the
@@ -166,6 +200,11 @@ function getHintWorker() {
         abandonHintWorker();
       } else if (msg.type === 'analysis') {
         receiveAnalysis(msg, 'worker');
+      } else if (msg.type === 'review') {
+        receiveReview(msg);
+      } else if (msg.type === 'review-error') {
+        console.warn('[chessnn] review failed in the worker:', msg.message);
+        if (coach && coach.id === msg.id && coach.pending) reviewOnPage(coach);
       } else if (msg.type === 'analysis-error') {
         console.warn('[chessnn] hint worker failed:', msg.message);
         if (msg.id === hintReqId && hintSource === 'worker') startMainAnalysis(msg.id);
@@ -188,6 +227,7 @@ function abandonHintWorker() {
   hintWorkerOk = false;
   if (hintWorker) { try { hintWorker.terminate(); } catch (_) {} hintWorker = null; }
   if (hintsWanted() && hintSource === 'worker' && (hintsPending || hintsLive)) startMainAnalysis(hintReqId);
+  if (coach && coach.pending) reviewOnPage(coach);
 }
 
 // Resolves to {move, info}, searching off-thread when possible.
@@ -282,10 +322,16 @@ function getSquareEl(r, c) {
 }
 
 function renderBoard() {
+  // In replay the board shows a position from one of the coach's lines.
+  const replay = replayState();
+  const shown = replay || gameState;
+  boardEl.classList.toggle('replay', !!replay);
+  previewTag.hidden = !replay;
+
   boardEl.querySelectorAll('.sq').forEach(sq => {
     const r = +sq.dataset.r;
     const c = +sq.dataset.c;
-    const piece = gameState.board[r][c];
+    const piece = shown.board[r][c];
     const glyph = PIECE_GLYPHS[piece] || '';
 
     const old = sq.querySelector('.piece-span');
@@ -298,23 +344,28 @@ function renderBoard() {
       sq.appendChild(span);
     }
 
-    sq.classList.remove('selected', 'legal', 'legal-cap', 'last-move-from', 'last-move-to');
+    sq.classList.remove('selected', 'legal', 'legal-cap', 'unsafe', 'last-move-from', 'last-move-to');
   });
 
-  if (gameState.lastMove) {
-    const { from: [fr, fc], to: [tr, tc] } = gameState.lastMove;
+  const last = replay ? coach.view.line.moves[coach.view.step - 1] : gameState.lastMove;
+  if (last) {
+    const { from: [fr, fc], to: [tr, tc] } = last;
     getSquareEl(fr, fc)?.classList.add('last-move-from');
     getSquareEl(tr, tc)?.classList.add('last-move-to');
   }
 
-  if (selectedSq) {
+  if (selectedSq && !replay) {
     const [sr, sc] = selectedSq;
     getSquareEl(sr, sc)?.classList.add('selected');
+    // Learn mode marks the squares where the piece would simply be lost.
+    const unsafe = mode === 'learn' ? unsafeMoves(gameState, selectedLegal) : [];
     for (const mv of selectedLegal) {
       const el = getSquareEl(mv.to[0], mv.to[1]);
       el?.classList.add(mv.captured !== 0 || mv.enPassant ? 'legal-cap' : 'legal');
+      if (unsafe.includes(mv)) el?.classList.add('unsafe');
     }
   }
+  renderCoachLayer();
 }
 
 function renderCaptured() {
@@ -384,6 +435,8 @@ boardEl.addEventListener('touchstart', e => {
 }, { passive: false });
 
 function onBoardTap(e) {
+  // A tap on a replayed position returns to the game; it never plays a move.
+  if (replayState()) { leaveReplay(); return; }
   if (gameOver || sideToMove !== humanSide || aiThinking) return;
   const sqEl = e.target.closest('.sq');
   if (!sqEl) return;
@@ -393,7 +446,16 @@ function onBoardTap(e) {
 function selectSquare(r, c) {
   selectedSq = [r, c];
   selectedLegal = legalMoves.filter(mv => mv.from[0] === r && mv.from[1] === c);
+  inspect = null;
   renderBoard();
+  renderCoachTip();
+}
+
+function deselect() {
+  selectedSq = null; selectedLegal = [];
+  inspect = null;
+  renderBoard();
+  renderCoachTip();
 }
 
 function handleSquareTap(r, c) {
@@ -401,17 +463,22 @@ function handleSquareTap(r, c) {
   const friendSign = humanSide === 'white' ? 1 : -1;
 
   if (!selectedSq) {
-    if (Math.sign(piece) !== friendSign) return;
+    if (Math.sign(piece) !== friendSign) {
+      // Learn mode: tapping an enemy piece shows what it attacks.
+      if (mode !== 'learn') return;
+      const again = inspect && inspect.r === r && inspect.c === c;
+      inspect = piece !== 0 && !again
+        ? Object.assign({ r, c }, inspectPiece(gameState, r, c, friendSign)) : null;
+      renderBoard();
+      renderCoachTip();
+      return;
+    }
     selectSquare(r, c);
     return;
   }
 
   const [sr, sc] = selectedSq;
-  if (sr === r && sc === c) {
-    selectedSq = null; selectedLegal = [];
-    renderBoard();
-    return;
-  }
+  if (sr === r && sc === c) { deselect(); return; }
 
   const candidates = selectedLegal.filter(mv => mv.to[0] === r && mv.to[1] === c);
   if (candidates.length > 0) {
@@ -423,18 +490,23 @@ function handleSquareTap(r, c) {
     return;
   }
 
-  if (Math.sign(piece) === friendSign) {
-    selectSquare(r, c);
-  } else {
-    selectedSq = null; selectedLegal = [];
-    renderBoard();
-  }
+  if (Math.sign(piece) === friendSign) selectSquare(r, c);
+  else deselect();
 }
 
 // ── Move Application ───────────────────────────────────────────────────────
 function applyMove(mv, bySide) {
   if (bySide === humanSide) clearHints();
   history.push(snapshot());
+
+  // Learn mode needs the position the move was played from.
+  const learning = mode === 'learn';
+  const before = learning ? JSON.parse(JSON.stringify(gameState)) : null;
+  if (before) before._sideToMove = bySide;
+  const keysBefore = learning ? zobristKeys.slice() : null;
+  const plyBefore = history.length - 1;
+  const choices = legalMoves.length;
+  inspect = null;
 
   gameState = makeMove(gameState, mv);
   gameState._sideToMove = opposite(bySide);
@@ -450,7 +522,13 @@ function applyMove(mv, bySide) {
     searchedEval = null;
   }
 
+  if (learning) {
+    if (bySide === humanSide) startReview(before, mv, keysBefore, plyBefore, choices);
+    else coachReply(before, mv, plyBefore);
+  }
+
   renderBoard();
+  renderCoach();
   renderCaptured();
   updateStatus();
   updateEvalBar();
@@ -530,6 +608,7 @@ function goBack() {
   aiThinking = false;
   hideThinking();
   clearHints();
+  clearCoach();
 
   const snap = history[idx];
   history.length = idx;
@@ -571,6 +650,7 @@ function hintPayload(type, extra) {
 
 function requestHints() {
   clearHints();
+  prepareReview();
   if (!hintsWanted()) return;
 
   const id = ++hintReqId;
@@ -831,46 +911,404 @@ function renderHintLayer() {
   hintsDrawn = hints.length;
 }
 
-// Standard algebraic notation with piece glyphs, e.g. "♘f3", "exd5", "O-O".
-function toSAN(state, side, mv) {
-  if (mv.castle) return mv.castle === 'K' ? 'O-O' : 'O-O-O';
+// ── Learn mode: the coach ──────────────────────────────────────────────────
+//
+// What the player sees, in the panel under the board:
+//   a grade and one sentence answering "why?",
+//   a tab per line — their move, the stronger move, the engine's reply —
+//   and under the open tab its reasons. Tapping a reason draws it on the
+//   board: arrows for attacks and defences, rings on the squares that matter.
+//   The stepper replays the open line move by move.
+//
+// The reasons come from js/explain.js; the grade and the lines from the
+// engine, through js/review.js running in the analysis worker.
 
-  const file = c => String.fromCharCode(97 + c);
-  const sq = (r, c) => file(c) + (8 - r);
-  const [fr, fc] = mv.from, [tr, tc] = mv.to;
-  const moving = state.board[fr][fc];
-  const pt = Math.abs(moving);
-  const capture = mv.captured !== 0 || mv.enPassant;
+function learnWanted() {
+  return mode === 'learn' && gameState !== null && !gameOver;
+}
 
-  let san = '';
-  if (pt === 1) {
-    if (capture) san += file(fc) + 'x';
-    san += sq(tr, tc);
-    if (mv.promotion) san += '=' + PIECE_GLYPHS[Math.abs(mv.piece)];
+// While the player thinks, deepen the position quietly. Whatever they then
+// play is reviewed from that depth, usually at once.
+function prepareReview() {
+  if (!learnWanted() || aiThinking || sideToMove !== humanSide) return;
+  const hw = hintWorkerOk !== false ? getHintWorker() : null;
+  if (hw) hw.postMessage(hintPayload('prepare', { id: 0, count: 1, budgetMs: 20000 }));
+}
+
+function clearCoach() {
+  reviewReqId++;
+  if (coach && coach.timer) clearTimeout(coach.timer);
+  coach = null;
+  inspect = null;
+  if (gameState) { renderBoard(); renderCoach(); }
+}
+
+// The player has moved: ask for the review, and show what can be said at once.
+function startReview(before, mv, keys, ply, choices) {
+  if (coach && coach.timer) clearTimeout(coach.timer);
+  const id = ++reviewReqId;
+  coach = {
+    id, before, move: mv, side: humanSide, ply, choices,
+    san: toSAN(before, humanSide, mv),
+    book: inBook(before, humanSide, mv, ply),
+    req: { state: before, played: mv, useNN: nnIsReady(), history: keys, budgetMs: REVIEW_MS },
+    pending: true, onPage: false, review: null, reply: null, view: null, touched: false, timer: null,
+  };
+
+  const hw = hintWorkerOk !== false ? getHintWorker() : null;
+  if (!hw) { reviewOnPage(coach); return; }
+  hw.postMessage(Object.assign({ type: 'review', id }, coach.req));
+  // Never wait silently on a worker: past this, the page does the review.
+  const c = coach;
+  c.timer = setTimeout(() => { if (coach === c && c.pending) reviewOnPage(c); }, 6000);
+}
+
+// The fallback: the same review, in short slices on the page's own thread.
+function reviewOnPage(c) {
+  if (c.onPage) return;
+  c.onPage = true;
+  runReview(c.req, () => coach === c && c.pending, () => new Promise(r => setTimeout(r, 15)))
+    .then(res => { if (res) receiveReview(Object.assign({ id: c.id }, res)); })
+    .catch(err => {
+      console.error('[chessnn] review failed:', err);
+      if (coach === c) { c.pending = false; c.failed = true; renderCoach(); }
+    });
+}
+
+function receiveReview(msg) {
+  const c = coach;
+  if (!c || c.id !== msg.id || !c.pending) return;     // the game has moved on
+  if (c.timer) { clearTimeout(c.timer); c.timer = null; }
+  c.pending = false;
+  try {
+    c.review = reviewMove({
+      before: c.before, side: c.side, move: c.move, best: msg.best, played: msg.played,
+      gamePly: c.ply, legalCount: c.choices, book: c.book, opening: openingLabel,
+    });
+  } catch (err) {
+    console.error('[chessnn] could not explain the move:', err);
+    c.failed = true;
+  }
+  settleView();
+  renderBoard();
+  renderCoach();
+}
+
+// The engine has moved: say why, and what it threatens now.
+function coachReply(before, mv, ply) {
+  if (!coach) {
+    // No move of the player's to go with it (the engine opened the game, or
+    // Learn mode was switched on during its turn).
+    coach = { id: ++reviewReqId, side: humanSide, pending: false, review: null, reply: null,
+              view: null, touched: false, timer: null };
+  }
+  try {
+    const pv = lastAIInfo && lastAIInfo.pv ? uciToMoves(before, aiSide, lastAIInfo.pv).slice(1) : [];
+    coach.reply = explainReply({ before, side: aiSide, move: mv, pv, gamePly: ply });
+    coach.reply.ply = ply;
+    coach.reply.book = !!(lastAIInfo && lastAIInfo.book);
+  } catch (err) {
+    console.error('[chessnn] could not explain the reply:', err);
+  }
+  settleView();
+}
+
+function coachSections() {
+  if (!coach) return [];
+  const out = coach.review ? coach.review.sections.slice() : [];
+  if (coach.reply) out.push(coach.reply.section);
+  return out;
+}
+
+function sectionById(id) { return coachSections().find(sec => sec.id === id) || null; }
+
+// Positions along a section's line, worked out once.
+function lineOf(sec) {
+  if (!sec._walk) {
+    const w = walkLine(sec.line.start, sec.line.side, sec.line.moves);
+    sec._walk = { states: w.states, sides: w.sides, notes: [] };
+    sec._ply = sec.id === 'reply' ? coach.reply.ply : coach.ply;
+  }
+  return sec._walk;
+}
+
+function sameBoard(a, b) {
+  for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) if (a.board[r][c] !== b.board[r][c]) return false;
+  return true;
+}
+
+// Is the position the view asks for the one actually on the board?
+function viewIsLive() {
+  const v = coach && coach.view;
+  if (!v || v.step === null) return true;
+  const w = lineOf(v.sec);
+  return w.sides[v.step] === sideToMove && sameBoard(w.states[v.step], gameState);
+}
+
+function replayState() {
+  const v = coach && coach.view;
+  if (mode !== 'learn' || !v || v.step === null || viewIsLive()) return null;
+  return lineOf(v.sec).states[v.step];
+}
+
+// Show `step` of a section's line, with the marks of reason `item` (or -1).
+function setView(secId, step, item) {
+  const sec = sectionById(secId);
+  if (!sec) { coach.view = null; return; }
+  coach.view = { sec, line: sec.line, step, item };
+}
+
+// The player asked for something on the board: put down whatever was held.
+function pick(secId, step, item) {
+  coach.touched = true;
+  selectedSq = null; selectedLegal = [];
+  inspect = null;
+  setView(secId, step, item);
+  renderBoard();
+  renderCoach();
+}
+
+// Choose what to show when something new arrives. A line the player is in
+// the middle of replaying is left alone.
+function settleView() {
+  if (!coach) return;
+  if (coach.touched && replayState()) return;
+  const secs = coachSections();
+  if (!secs.length) { coach.view = null; return; }
+  const weak = coach.review && WEAK_GRADES.includes(coach.review.grade);
+  const reply = secs.find(sec => sec.id === 'reply');
+  const sec = (!weak && reply) || secs.find(sec => sec.id === 'played') || secs[0];
+  // Show the first reason straight away when it concerns the position on the
+  // board; otherwise leave the board alone until the player asks.
+  setView(sec.id, sec.items[0].step, 0);
+  if (!viewIsLive()) setView(sec.id, null, -1);
+  coach.touched = false;
+}
+
+function leaveReplay() {
+  if (!coach || !coach.view) return;
+  coach.view.step = null;
+  coach.view.item = -1;
+  renderBoard();
+  renderCoach();
+}
+
+function stepTo(step) {
+  const v = coach && coach.view;
+  if (!v) return;
+  const n = v.line.moves.length;
+  step = Math.max(0, Math.min(n, step));
+  // A reason that belongs to this step brings its marks with it.
+  pick(v.sec.id, step, v.sec.items.findIndex(it => it.step === step));
+}
+
+// What a move of the open line does, for the stepper's caption and marks.
+function stepNotes(v, step) {
+  const w = lineOf(v.sec);
+  if (step < 1) return null;
+  if (!w.notes[step]) {
+    w.notes[step] = describeMove(w.states[step - 1], w.sides[step - 1], v.line.moves[step - 1],
+                                 { you: humanSide === 'white' ? 1 : -1, gamePly: v.sec._ply + step - 1 });
+  }
+  return w.notes[step];
+}
+
+function moveLabel(v, step) {
+  lineOf(v.sec);
+  const ply = v.sec._ply + step - 1;
+  return `${Math.floor(ply / 2) + 1}${ply % 2 === 0 ? '.' : '…'} ${stepNotes(v, step).san}`;
+}
+
+const TONE_ICON = { good: '✓', bad: '✗', warn: '!', info: '•' };
+
+function renderCoach() {
+  const on = mode === 'learn';
+  coachEl.hidden = !on;
+  const secs = on ? coachSections() : [];
+  const full = on && !!coach && (coach.pending || secs.length > 0 || coach.failed);
+  document.body.classList.toggle('coach-full', full && !coachCollapsed);
+  coachEl.classList.toggle('collapsed', coachCollapsed);
+  coachEl.classList.toggle('intro', !full);
+  if (!on) return;
+
+  // ── Head: the grade and the one-sentence answer ──
+  coachFold.hidden = !full;
+  coachFold.textContent = coachCollapsed ? '▴' : '▾';
+  coachFold.setAttribute('aria-label', coachCollapsed ? 'Show the explanation' : 'Show the game settings');
+  const rv = coach && coach.review;
+  coachGrade.hidden = !rv && !(coach && coach.pending);
+  if (rv) {
+    coachGrade.textContent = rv.label;
+    coachGrade.className = 'grade ' + rv.tone;
+    coachText.innerHTML = '';
+    const b = document.createElement('b');
+    b.textContent = rv.san + ' ';
+    coachText.append(b, rv.headline);
+  } else if (coach && coach.pending) {
+    coachGrade.textContent = '…';
+    coachGrade.className = 'grade info';
+    coachText.innerHTML = `<b></b>Looking at your move<span class="dots"></span>`;
+    coachText.querySelector('b').textContent = coach.san + ' ';
+  } else if (coach && coach.failed) {
+    coachText.textContent = 'This move could not be analysed.';
+  } else if (coach && coach.reply) {
+    coachText.innerHTML = '';
+    const b = document.createElement('b');
+    b.textContent = `Engine: ${coach.reply.san} `;
+    coachText.append(b, coach.reply.book ? 'An opening-book move. ' + coach.reply.headline : coach.reply.headline);
   } else {
-    san += PIECE_GLYPHS[pt];
-    // Disambiguate when another piece of the same kind can reach the square.
-    const rivals = getLegalMoves(state, side).filter(o =>
-      Math.abs(state.board[o.from[0]][o.from[1]]) === pt &&
-      o.to[0] === tr && o.to[1] === tc &&
-      (o.from[0] !== fr || o.from[1] !== fc));
-    if (rivals.length) {
-      const sameFile = rivals.some(o => o.from[1] === fc);
-      const sameRank = rivals.some(o => o.from[0] === fr);
-      if (!sameFile) san += file(fc);
-      else if (!sameRank) san += String(8 - fr);
-      else san += sq(fr, fc);
-    }
-    if (capture) san += 'x';
-    san += sq(tr, tc);
+    coachText.textContent = 'Play a move and it will be explained here.';
   }
 
-  const after = makeMove(state, mv);
-  const them = opposite(side);
-  if (isInCheck(after, them)) {
-    san += getLegalMoves(after, them).length === 0 ? '#' : '+';
+  // ── Tabs and the open tab's reasons ──
+  const v = coach && coach.view;
+  coachTabs.innerHTML = '';
+  coachItems.innerHTML = '';
+  for (const sec of secs) {
+    const tab = document.createElement('button');
+    tab.className = 'coach-tab';
+    tab.setAttribute('role', 'tab');
+    tab.setAttribute('aria-selected', String(!!v && v.sec === sec));
+    tab.dataset.sec = sec.id;
+    tab.textContent = sec.title;
+    bindTap(tab, () => pick(sec.id, sec.items[0].step, 0));
+    coachTabs.appendChild(tab);
   }
-  return san;
+  if (v) {
+    v.sec.items.forEach((it, i) => {
+      const li = document.createElement('li');
+      li.className = `coach-item ${it.tone}` + (v.item === i && v.step === it.step ? ' on' : '');
+      li.setAttribute('role', 'button');
+      li.innerHTML = `<span class="ic">${TONE_ICON[it.tone] || '•'}</span><span class="tx"></span>`;
+      li.querySelector('.tx').textContent = it.text;
+      // A plain click, so that a touch which starts on a reason can still
+      // scroll the list.
+      li.addEventListener('click', () => {
+        const same = v.item === i && v.step === it.step;
+        if (same && replayState()) { leaveReplay(); return; }
+        pick(v.sec.id, it.step, i);
+      });
+      coachItems.appendChild(li);
+    });
+    const onItem = coachItems.querySelector('.on');
+    if (onItem && onItem.scrollIntoView) onItem.scrollIntoView({ block: 'nearest' });
+  }
+
+  // ── Stepper ──
+  stepperEl.hidden = !v;
+  if (v) {
+    const n = v.line.moves.length;
+    const at = v.step === null ? -1 : v.step;
+    stepLabel.textContent = at < 0 ? `${n} move${n === 1 ? '' : 's'} in this line`
+      : at === 0 ? `Before the move · 0/${n}` : `${moveLabel(v, at)} · ${at}/${n}`;
+    document.getElementById('step-first').disabled = at === 0;
+    document.getElementById('step-prev').disabled = at === 0;
+    document.getElementById('step-next').disabled = at >= n;
+    stepLive.hidden = !replayState();
+  }
+  renderCoachTip();
+}
+
+// One line of running commentary under the reasons.
+function renderCoachTip() {
+  if (mode !== 'learn') return;
+  const v = coach && coach.view;
+  let text = '';
+  if (inspect) {
+    text = inspect.text;
+  } else if (selectedSq) {
+    const lost = unsafeMoves(gameState, selectedLegal).length;
+    if (lost) text = `Red squares: the piece would be lost there (${lost} of its ${selectedLegal.length} moves).`;
+    else if (selectedLegal.length) text = 'Every square this piece can reach is safe for it.';
+    else text = 'This piece has no legal move.';
+  } else if (v && v.step !== null && v.item < 0) {
+    if (v.step === 0) text = 'The position before the move.';
+    else {
+      const d = stepNotes(v, v.step);
+      text = d.notes.length ? d.notes[0].text : 'A quiet move.';
+    }
+  } else if (!coach || (!coach.pending && !coachSections().length)) {
+    text = 'Tap one of your pieces to see where it is safe, or an enemy piece to see what it attacks.';
+  } else if (coach && !coach.touched && coachSections().length) {
+    text = 'Tap a reason to see it on the board. ◀ ▶ replay the line.';
+  }
+  coachTip.textContent = text;
+  coachTip.hidden = !text;
+}
+
+// ── Drawing reasons on the board ───────────────────────────────────────────
+const MARK_COLORS = {
+  attack: 'var(--mark-attack)', danger: 'var(--mark-attack)',
+  defend: 'var(--mark-defend)', good: 'var(--mark-defend)',
+  line: 'var(--mark-line)', focus: 'var(--mark-line)',
+  move: 'var(--mark-move)',
+};
+
+function boardXY(r, c) {
+  const vr = boardFlipped ? 7 - r : r;
+  const vc = boardFlipped ? 7 - c : c;
+  return [vc * 100, vr * 100];
+}
+
+function svgEl(name, attrs) {
+  const el = document.createElementNS(SVG_NS, name);
+  for (const k in attrs) el.setAttribute(k, attrs[k]);
+  return el;
+}
+
+function drawRing(layer, sq, kind) {
+  const [x, y] = boardXY(sq[0], sq[1]);
+  const color = MARK_COLORS[kind] || MARK_COLORS.focus;
+  layer.appendChild(svgEl('rect', {
+    x: x + 5, y: y + 5, width: 90, height: 90, rx: 12, class: 'mark-ring ' + kind,
+    fill: color, 'fill-opacity': kind === 'focus' ? 0.22 : 0.16, stroke: color, 'stroke-width': 7,
+  }));
+}
+
+function drawArrow(layer, from, to, kind) {
+  const [fx, fy] = boardXY(from[0], from[1]);
+  const [tx, ty] = boardXY(to[0], to[1]);
+  const x1 = fx + 50, y1 = fy + 50, x2 = tx + 50, y2 = ty + 50;
+  const len = Math.hypot(x2 - x1, y2 - y1);
+  if (len < 1) return;
+  const ux = (x2 - x1) / len, uy = (y2 - y1) / len;
+  const w = kind === 'move' ? 11 : 13;
+  const head = 32, half = w * 1.4;
+  const bx = x2 - ux * head, by = y2 - uy * head;
+  const color = MARK_COLORS[kind] || MARK_COLORS.line;
+  const g = svgEl('g', { class: 'mark-arrow ' + kind, opacity: kind === 'move' ? 0.75 : 0.9 });
+  g.appendChild(svgEl('line', {
+    x1: x1 + ux * 26, y1: y1 + uy * 26, x2: bx, y2: by,
+    stroke: color, 'stroke-width': w, 'stroke-linecap': 'round',
+    'stroke-dasharray': kind === 'defend' ? '4 20' : 'none',
+  }));
+  g.appendChild(svgEl('polygon', {
+    points: `${x2},${y2} ${bx - uy * half},${by + ux * half} ${bx + uy * half},${by - ux * half}`,
+    fill: color,
+  }));
+  layer.appendChild(g);
+}
+
+function renderCoachLayer() {
+  while (coachLayer.firstChild) coachLayer.removeChild(coachLayer.firstChild);
+  if (mode !== 'learn' || !gameState) return;
+
+  let marks = null, moved = null;
+  const v = coach && coach.view;
+  if (inspect) marks = inspect;
+  else if (selectedSq) marks = null;                 // the legal-move dots have the board
+  else if (v && v.step !== null) {
+    if (v.step === 0) moved = { from: v.line.moves[0].from, to: v.line.moves[0].to, next: true };
+    else if (replayState()) moved = v.line.moves[v.step - 1];
+    if (v.item >= 0) marks = v.sec.items[v.item];
+    else if (v.step > 0) { const d = stepNotes(v, v.step); marks = d.notes[0] || null; }
+  }
+
+  // The move itself underneath, then rings, then arrows on top.
+  if (moved && !(marks && marks.arrows.some(a => a.kind === 'move'))) drawArrow(coachLayer, moved.from, moved.to, 'move');
+  if (!marks) return;
+  for (const q of marks.squares) drawRing(coachLayer, q.sq, q.kind);
+  for (const a of marks.arrows) drawArrow(coachLayer, a.from, a.to, a.kind);
 }
 
 // ── AI ─────────────────────────────────────────────────────────────────────
@@ -899,7 +1337,9 @@ function requestAIMove() {
     // searched evaluation, so the bar keeps using the engine's own reading.
     searchedEval = opponent === 'engine' && res.info && typeof res.info.score === 'number'
       ? res.info.score : null;
+    lastAIInfo = res.info || null;
     applyMove(best, forSide);
+    lastAIInfo = null;
   });
 }
 
@@ -1025,6 +1465,20 @@ bindTap(playBlackBtn, () => requestNewGame('black'));
 bindTap(newGameBtn,   () => requestNewGame(humanSide));
 bindTap(backBtn,      () => goBack());
 
+// Learn mode: the stepper and the fold that swaps the explanation for the
+// game settings and back.
+bindTap(document.getElementById('step-first'), () => stepTo(0));
+bindTap(document.getElementById('step-prev'),  () => stepTo((coach && coach.view && coach.view.step !== null ? coach.view.step : 1) - 1));
+bindTap(document.getElementById('step-next'),  () => stepTo((coach && coach.view && coach.view.step !== null ? coach.view.step : 0) + 1));
+bindTap(stepLive, () => leaveReplay());
+bindTap(coachFold, () => { coachCollapsed = !coachCollapsed; renderCoach(); });
+document.addEventListener('keydown', e => {
+  if (mode !== 'learn' || !coach || !coach.view || confirmResolve) return;
+  if (e.key === 'ArrowRight') document.getElementById('step-next').click();
+  if (e.key === 'ArrowLeft')  document.getElementById('step-prev').click();
+  if (e.key === 'Escape')     leaveReplay();
+});
+
 bindTap(confirmYes, () => closeConfirm(true));
 bindTap(confirmNo,  () => closeConfirm(false));
 confirmModal.addEventListener('click', e => { if (e.target === confirmModal) closeConfirm(false); });
@@ -1117,6 +1571,7 @@ function setMode(next) {
   modeSwitch.querySelectorAll('.mode-btn').forEach(b =>
     b.setAttribute('aria-checked', String(b.dataset.mode === mode)));
   document.body.classList.toggle('mode-help', mode === 'help');
+  document.body.classList.toggle('mode-learn', mode === 'learn');
 
   // Cross-fade the caption rather than snapping it.
   if (changed) {
@@ -1130,8 +1585,11 @@ function setMode(next) {
   }
 
   updateBackBtn();
+  if (mode !== 'learn') clearCoach();
   if (mode === 'help') { if (!hints.length && !hintsPending) requestHints(); }
+  else if (mode === 'learn') { clearHints(); prepareReview(); }
   else { clearHints(); stopHints(); }
+  if (gameState) { renderBoard(); renderCoach(); }
 }
 
 modeSwitch.querySelectorAll('.mode-btn').forEach(btn => {
@@ -1175,6 +1633,7 @@ function startNewGame(chosenHumanSide = humanSide) {
   hideThinking();
   clearHints();
   stopHints();
+  clearCoach();
   resetSearchState();  // no knowledge carries over between games
   humanSide    = chosenHumanSide;
   aiSide       = opposite(chosenHumanSide);
@@ -1198,6 +1657,7 @@ function startNewGame(chosenHumanSide = humanSide) {
   renderCaptured();
   updateEvalBar();
   updateBackBtn();
+  renderCoach();
   setStatus('White to move');
   if (aiSide === 'white') requestAIMove(); // AI goes first when playing as Black
   else requestHints();

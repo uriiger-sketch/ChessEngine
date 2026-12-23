@@ -18,6 +18,7 @@ import { makeMove } from './chess.js';
 import { loadModel, isReady as nnIsReady } from './neural.js';
 import { APP_VERSION } from './version.js';
 import { loadBook, bookMove } from './book.js';
+import { runReview } from './review.js';
 
 // The opening book is only needed by the network-only opponent; load it in
 // the background so it is ready by the time a game starts.
@@ -46,6 +47,12 @@ loadModel().then(() => {
 //   ponder   the engine's turn: deepen the position after the engine's
 //            expected reply, silently, so it is ready when the reply comes
 //   stop     leave Help mode
+//
+// Learn mode uses the same worker for two more:
+//   prepare  the player's turn: deepen silently, so that the review of
+//            whatever they play starts from a deep analysis instead of nothing
+//   review   the player has moved: compare their move with the engine's
+//            choice and report both lines (see js/review.js)
 const STEP_MS      = 150;     // work between yields; bounds switching latency
 const MIN_SHOW     = 6;       // depths below this are noise, not worth showing
 // On the player's turn the suggestions keep refining for this long, counted
@@ -66,6 +73,7 @@ function withinBudget(j) {
 function beginTurn(j, msg) {
   j.id = msg.id;
   j.ponder = false;
+  j.silent = msg.type === 'prepare';
   j.turnStart = Date.now();
   j.budget = msg.budgetMs > 0 ? msg.budgetMs : TURN_MS;
 }
@@ -80,7 +88,7 @@ function yieldToEvents() {
 
 function post(j, done) {
   const a = j.a;
-  if (j.ponder || a.depth < MIN_SHOW && !done && !a.done) return;
+  if (j.ponder || j.silent || a.depth < MIN_SHOW && !done && !a.done) return;
   self.postMessage({
     type: 'analysis', id: j.id,
     lines: a.lines.map(l => ({ move: l.move, score: l.score, mateIn: l.mateIn })),
@@ -118,6 +126,9 @@ function helpOpts(msg) {
 }
 
 function startAnalysis(msg) {
+  // A review in progress is short and its answer is wanted; whatever asks for
+  // the worker meanwhile waits for it rather than cutting it off.
+  if (job && job.review) { job.next = msg; return; }
   // Already on it — typically a ponder hit: the engine played the reply we
   // expected, so the analysis has been deepening this exact position all
   // through the engine's turn. Hand over what it has at once and carry on.
@@ -131,6 +142,28 @@ function startAnalysis(msg) {
           running: false };
   beginTurn(job, msg);
   run(job);
+}
+
+// Learn mode: grade the move the player just made. If the worker has been
+// preparing on this very position, the review picks up where that got to.
+async function startReview(msg) {
+  const prepared = job && job.a && analysisMatches(job.a, msg.state) ? job.a : null;
+  const j = { review: true, next: null };
+  job = j;
+  try {
+    const res = await runReview(
+      { state: msg.state, played: msg.played, useNN: msg.useNN && nnIsReady(),
+        history: msg.history, budgetMs: msg.budgetMs },
+      () => job === j, yieldToEvents, prepared);
+    if (res) self.postMessage(Object.assign({ type: 'review', id: msg.id }, res));
+    else if (job === j) self.postMessage({ type: 'review-error', id: msg.id, message: 'no analysis' });
+  } catch (err) {
+    self.postMessage({ type: 'review-error', id: msg.id, message: String((err && err.message) || err) });
+  }
+  if (job === j) {
+    job = null;
+    if (j.next) startAnalysis(j.next);
+  }
 }
 
 // The player has moved; the engine is thinking. Work out the reply the engine
@@ -170,6 +203,11 @@ self.onmessage = (e) => {
     try { startAnalysis(msg); } catch (err) { failed(msg.id, err); }
     return;
   }
+  if (msg.type === 'prepare') {
+    try { startAnalysis(msg); } catch (_) { job = null; }
+    return;
+  }
+  if (msg.type === 'review')  { startReview(msg); return; }
   if (msg.type === 'ponder') {
     // A failed ponder costs nothing but the head start; the next 'analyse'
     // simply starts from scratch.
@@ -192,7 +230,8 @@ self.onmessage = (e) => {
     }
     self.postMessage({
       type: 'result', id: msg.id, move,
-      info: book ? { book: true } : { depth: searchInfo.depth, score: searchInfo.score, nodes: searchInfo.nodes },
+      info: book ? { book: true }
+                 : { depth: searchInfo.depth, score: searchInfo.score, nodes: searchInfo.nodes, pv: searchInfo.pv.slice(0, 8) },
     });
   } catch (err) {
     self.postMessage({

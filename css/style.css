@@ -629,3 +629,206 @@ body.mode-help #hint-panel { max-height: 64px; opacity: 1; }
 @media (orientation: landscape) and (max-width: 700px) {
   .mode-btn { font-size: 11px; }
 }
+
+
+/* ── Learn mode: the coach ── */
+:root {
+  --mark-attack: #e5484d;
+  --mark-defend: #43b047;
+  --mark-line:   #3d9be9;
+  --mark-move:   #f0a33a;
+}
+
+#coach-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 7;                  /* arrows run over the pieces they point at */
+}
+.mark-arrow, .mark-ring { animation: fade-in 0.25s ease both; }
+
+/* A replayed position is not the game: tint the board and say so. */
+#board.replay { filter: saturate(0.72) brightness(0.94); }
+#preview-tag {
+  position: absolute;
+  left: 50%;
+  bottom: 0;
+  /* Straddles the board's lower edge, so it covers no piece. */
+  transform: translate(-50%, 50%);
+  z-index: 9;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: rgba(20, 20, 20, 0.88);
+  border: 1px solid var(--mark-move);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  pointer-events: none;
+}
+#preview-tag[hidden] { display: none; }
+
+/* Squares on which the selected piece would be lost. */
+.sq.legal.unsafe::after { background: rgba(229, 72, 77, 0.78); }
+.sq.legal-cap.unsafe::after { border-color: rgba(229, 72, 77, 0.78); }
+
+#coach {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-height: 0;
+  padding: 7px 8px;
+  border-radius: 10px;
+  background: #232323;
+  border: 1px solid #353535;
+}
+#coach[hidden] { display: none; }
+/* With a review on show the coach takes the room the settings had. */
+body.coach-full #coach { flex: 1 1 0; }
+body.coach-full #captured-wrap,
+body.coach-full #think-row,
+body.coach-full #opponent-row,
+body.coach-full #colour-row,
+body.coach-full #mode-caption,
+body.coach-full #footer { display: none; }
+
+#coach-head { display: flex; align-items: flex-start; gap: 7px; }
+#coach-text {
+  flex: 1;
+  font-size: 13px;
+  line-height: 1.3;
+  color: #dcdcdc;
+  user-select: text;
+  -webkit-user-select: text;
+}
+#coach-text b { color: #fff; }
+.grade {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.2px;
+  color: #111;
+  white-space: nowrap;
+}
+.grade[hidden] { display: none; }
+.grade.good { background: var(--mark-defend); }
+.grade.warn { background: var(--mark-move); }
+.grade.bad  { background: var(--mark-attack); color: #fff; }
+.grade.info { background: #8a8a8a; }
+
+#coach-fold {
+  flex-shrink: 0;
+  width: 28px; height: 24px;
+  border: none;
+  border-radius: 6px;
+  background: #3a3a3a;
+  color: #ccc;
+  font-size: 12px;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+#coach-fold[hidden] { display: none; }
+
+#coach-tabs { display: flex; gap: 4px; }
+#coach-tabs:empty { display: none; }
+.coach-tab {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 5px 4px;
+  border: 1px solid #3a3a3a;
+  border-radius: 7px;
+  background: #1b1b1b;
+  color: #a8a8a8;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.coach-tab[aria-selected="true"] { background: #3d7fc4; border-color: #3d7fc4; color: #fff; }
+
+#coach-items {
+  list-style: none;
+  flex: 1 1 0;
+  min-height: 34px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+#coach-items:empty { display: none; }
+.coach-item {
+  display: flex;
+  gap: 6px;
+  align-items: flex-start;
+  padding: 5px 6px;
+  border-radius: 7px;
+  border-left: 3px solid #555;
+  background: #1b1b1b;
+  font-size: 12.5px;
+  line-height: 1.3;
+  color: #d6d6d6;
+  cursor: pointer;
+  touch-action: pan-y;
+}
+.coach-item .ic { flex-shrink: 0; width: 12px; text-align: center; font-weight: 800; }
+.coach-item.good { border-left-color: var(--mark-defend); }
+.coach-item.good .ic { color: var(--mark-defend); }
+.coach-item.bad  { border-left-color: var(--mark-attack); }
+.coach-item.bad .ic { color: var(--mark-attack); }
+.coach-item.warn { border-left-color: var(--mark-move); }
+.coach-item.warn .ic { color: var(--mark-move); }
+.coach-item.info .ic { color: #9a9a9a; }
+.coach-item.on { background: #2f3b4a; color: #fff; }
+
+#coach-stepper { display: flex; align-items: center; gap: 4px; }
+#coach-stepper[hidden] { display: none; }
+.step-btn {
+  min-width: 38px;
+  height: 30px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 7px;
+  background: #3a3a3a;
+  color: #eee;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.step-btn:disabled { opacity: 0.35; }
+.step-btn[hidden] { display: none; }
+#step-live { background: var(--mark-move); color: #111; }
+#step-label {
+  flex: 1;
+  min-width: 0;
+  text-align: center;
+  font-size: 12px;
+  color: #c4c4c4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+#coach-tip { font-size: 12px; line-height: 1.3; color: #9db7d4; }
+#coach-tip[hidden] { display: none; }
+
+/* Folded: only the verdict stays, and the settings come back. */
+#coach.collapsed #coach-tabs,
+#coach.collapsed #coach-items,
+#coach.collapsed #coach-stepper,
+#coach.collapsed #coach-tip { display: none; }
+#coach.collapsed #coach-text {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+/* Before the first move there is only a line of guidance. */
+#coach.intro #coach-head { display: none; }

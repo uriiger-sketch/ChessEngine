@@ -14,7 +14,7 @@
 // All paths are relative to this worker's scope, so the app works the same at
 // a site root or in a subfolder (e.g. a GitHub Pages project site).
 
-const VERSION = '2.7.0';          // keep in step with js/version.js
+const VERSION = '2.8.0';          // keep in step with js/version.js
 const CACHE = 'chessnn-' + VERSION;
 
 const CODE = [
@@ -28,6 +28,9 @@ const CODE = [
   'js/evaluate.js',
   'js/engine.js',
   'js/neural.js',
+  'js/book.js',
+  'js/explain.js',
+  'js/review.js',
   'js/ui.js',
   'js/worker.js',
   'icons/icon-192.png',

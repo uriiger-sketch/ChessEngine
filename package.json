@@ -1,12 +1,12 @@
 {
   "name": "chess-nn-pwa",
-  "version": "2.7.0",
+  "version": "2.8.0",
   "description": "Neural network chess engine PWA for iPhone",
   "type": "module",
   "scripts": {
     "serve": "python3 -m http.server 8080",
     "train": "cd train && npm install && node train.js",
-    "test": "npm run test:perft && npm run test:eval && npm run test:tactics && npm run test:book && npm run test:convert",
+    "test": "npm run test:perft && npm run test:eval && npm run test:tactics && npm run test:book && npm run test:convert && npm run test:explain",
     "test:perft": "node test/perft.js",
     "test:perft:deep": "node test/perft.js --deep",
     "test:eval": "node test/eval.js --nn",
@@ -19,6 +19,8 @@
     "book": "cd train && node book.js",
     "test:book": "node test/book.js",
     "test:convert": "node test/convert.js --ms 80",
-    "rate:network": "for ms in 10 20 40 80 160; do node test/rate-network.js --ms $ms --games 20 --seed $ms > /tmp/rate_$ms.txt; done; node test/rate-summary.js /tmp/rate_10.txt /tmp/rate_20.txt /tmp/rate_40.txt /tmp/rate_80.txt /tmp/rate_160.txt"
+    "rate:network": "for ms in 10 20 40 80 160; do node test/rate-network.js --ms $ms --games 20 --seed $ms > /tmp/rate_$ms.txt; done; node test/rate-summary.js /tmp/rate_10.txt /tmp/rate_20.txt /tmp/rate_40.txt /tmp/rate_80.txt /tmp/rate_160.txt",
+    "test:explain": "node test/explain.js",
+    "test:learn": "NODE_PATH=/opt/node22/lib/node_modules PLAYWRIGHT_PATH=/opt/node22/lib/node_modules/playwright node test/learn.js"
   }
 }
