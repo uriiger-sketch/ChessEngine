@@ -7,11 +7,13 @@
 const PIECE_VALUES = [0, 100, 320, 330, 500, 900, 0]; // index by abs(piece code)
 const SIMPLE_VALUES = [0, 1, 3, 3, 5, 9, 0];
 
-// Indexed as PIECE_GLYPHS[code + 6] where code is -6..+6
-const PIECE_GLYPHS_ARR = ['♚','♛','♜','♝','♞','♟','','♙','♘','♗','♖','♕','♔'];
-const PIECE_GLYPHS = Object.fromEntries(
-  PIECE_GLYPHS_ARR.map((g, i) => [i - 6, g])
-);
+// Both sides use the SAME outline glyphs — CSS classes handle color differentiation
+const _PT_GLYPHS = ['', '♙', '♘', '♗', '♖', '♕', '♔']; // index = abs(piece code)
+const PIECE_GLYPHS = {};
+for (let pt = 0; pt <= 6; pt++) {
+  PIECE_GLYPHS[pt]  = _PT_GLYPHS[pt]; // white piece codes  0..6
+  PIECE_GLYPHS[-pt] = _PT_GLYPHS[pt]; // black piece codes -6..0 → same glyph
+}
 
 // Piece-square tables (from White's perspective, row 0 = rank 8, row 7 = rank 1)
 const PST = {
@@ -95,7 +97,8 @@ function initState() {
     bKc: true, bQc: true,   // Black kingside/queenside castling rights
     lastMove: null,          // {from, to, piece, captured}
     selected: null,          // [r, c] currently selected square
-    enPassantTarget: null    // [r, c] square a pawn can capture en passant
+    enPassantTarget: null,   // [r, c] square a pawn can capture en passant
+    halfmoveClock: 0         // plies since last capture or pawn move (50-move rule)
   };
 }
 
@@ -106,7 +109,8 @@ function cloneState(st) {
     bKc: st.bKc, bQc: st.bQc,
     lastMove: st.lastMove ? {...st.lastMove} : null,
     selected: st.selected ? [...st.selected] : null,
-    enPassantTarget: st.enPassantTarget ? [...st.enPassantTarget] : null
+    enPassantTarget: st.enPassantTarget ? [...st.enPassantTarget] : null,
+    halfmoveClock: st.halfmoveClock || 0
   };
 }
 
@@ -334,20 +338,76 @@ function makeMove(st, mv) {
     next.enPassantTarget = [(fr + tr) / 2, tc];
   }
 
+  // Halfmove clock: resets on a capture or any pawn move, else increments.
+  if (mv.captured || mv.enPassant || Math.abs(piece) === 1) next.halfmoveClock = 0;
+  else next.halfmoveClock = (st.halfmoveClock || 0) + 1;
+
   next.lastMove = mv;
   next.selected = null;
   return next;
+}
+
+// Compact key identifying a position for repetition detection. Per FIDE, two
+// positions are the same only if the side to move, castling rights and en
+// passant possibilities also match.
+function positionKey(st, side) {
+  let s = '';
+  for (let r = 0; r < 8; r++) s += st.board[r].join(',') + '/';
+  s += side[0];
+  s += (st.wKc ? 'K' : '') + (st.wQc ? 'Q' : '') + (st.bKc ? 'k' : '') + (st.bQc ? 'q' : '');
+  if (st.enPassantTarget) s += ':' + st.enPassantTarget[0] + st.enPassantTarget[1];
+  return s;
+}
+
+// Draw by insufficient mating material: K v K, K+minor v K, and K+B v K+B with
+// both bishops on the same colour squares.
+function insufficientMaterial(board) {
+  const minors = [];
+  for (let r = 0; r < 8; r++) {
+    for (let c = 0; c < 8; c++) {
+      const p = board[r][c];
+      if (p === 0) continue;
+      const pt = Math.abs(p);
+      if (pt === 6) continue;
+      if (pt === 1 || pt === 4 || pt === 5) return false;  // pawn/rook/queen can mate
+      minors.push({ pt, side: Math.sign(p), light: (r + c) % 2 === 0 });
+    }
+  }
+  if (minors.length <= 1) return true;                      // K v K, K+minor v K
+  if (minors.length === 2) {
+    const [a, b] = minors;
+    if (a.pt === 3 && b.pt === 3 && a.side !== b.side && a.light === b.light) return true;
+  }
+  return false;
 }
 
 function getLegalMoves(st, side) {
   return filterLegal(generateMoves(st, side), st, side);
 }
 
-function getGameStatus(st, side) {
+// repCount = how many times the current position has already occurred in the
+// game (1 = first occurrence). Pass it to enable threefold-repetition detection.
+function getGameStatus(st, side, repCount = 1) {
   const legal = getLegalMoves(st, side);
-  if (legal.length > 0) return {over: false, result: null};
-  if (isInCheck(st, side)) return {over: true, result: side === 'white' ? 'black_wins' : 'white_wins'};
-  return {over: true, result: 'draw'};
+
+  if (legal.length === 0) {
+    if (isInCheck(st, side)) {
+      return {over: true, result: side === 'white' ? 'black_wins' : 'white_wins', reason: 'checkmate'};
+    }
+    return {over: true, result: 'draw', reason: 'stalemate'};
+  }
+
+  if (insufficientMaterial(st.board)) {
+    return {over: true, result: 'draw', reason: 'insufficient material'};
+  }
+  if ((st.halfmoveClock || 0) >= 100) {          // 100 plies = 50 full moves
+    return {over: true, result: 'draw', reason: 'fifty-move rule'};
+  }
+  if (repCount >= 3) {
+    return {over: true, result: 'draw', reason: 'threefold repetition'};
+  }
+
+  return {over: false, result: null, reason: null};
 }
 
 function pieceSquareValue(piece, r, c) {
@@ -393,6 +453,7 @@ function evaluatePosition(st) {
   val += rookFileScore(board);
   val += kingSafety(board);
   val += pawnStructure(board);
+  val += passedPawns(board);
   return val;
 }
 
@@ -442,15 +503,54 @@ function kingSafety(board) {
 }
 
 function pawnStructure(board) {
+  // score positive = good for Black
+  const wFile = new Int8Array(8), bFile = new Int8Array(8);
+  for (let r = 0; r < 8; r++)
+    for (let c = 0; c < 8; c++) {
+      if (board[r][c] === 1)  wFile[c]++;
+      if (board[r][c] === -1) bFile[c]++;
+    }
+
   let score = 0;
   for (let c = 0; c < 8; c++) {
-    let wCount = 0, bCount = 0;
-    for (let r = 0; r < 8; r++) {
-      if (board[r][c] === 1) wCount++;
-      if (board[r][c] === -1) bCount++;
+    // Doubled pawn penalty
+    if (wFile[c] > 1) score += (wFile[c] - 1) * 20;
+    if (bFile[c] > 1) score -= (bFile[c] - 1) * 20;
+    // Isolated pawn penalty (no friendly pawns on adjacent files)
+    const wAdj = (c > 0 && wFile[c-1]) || (c < 7 && wFile[c+1]);
+    const bAdj = (c > 0 && bFile[c-1]) || (c < 7 && bFile[c+1]);
+    if (wFile[c] && !wAdj) score += 25; // isolated white pawn = bad for white = good for black
+    if (bFile[c] && !bAdj) score -= 25;
+  }
+  return score;
+}
+
+function passedPawns(board) {
+  // Passed pawn: no enemy pawns on same or adjacent files ahead of it
+  // score positive = good for Black
+  let score = 0;
+  for (let c = 0; c < 8; c++) {
+    for (let r = 1; r < 7; r++) {
+      if (board[r][c] === 1) { // White pawn; it advances toward row 0
+        let passed = true;
+        outer: for (let rr = 0; rr < r; rr++)
+          for (let cc = Math.max(0,c-1); cc <= Math.min(7,c+1); cc++)
+            if (board[rr][cc] === -1) { passed = false; break outer; }
+        if (passed) {
+          const advance = 7 - r; // rows from starting rank (1=rank3 to 5=rank7)
+          score -= advance * 18; // white passed pawn = good for white = bad for black
+        }
+      } else if (board[r][c] === -1) { // Black pawn; advances toward row 7
+        let passed = true;
+        outer: for (let rr = r + 1; rr < 8; rr++)
+          for (let cc = Math.max(0,c-1); cc <= Math.min(7,c+1); cc++)
+            if (board[rr][cc] === 1) { passed = false; break outer; }
+        if (passed) {
+          const advance = r;
+          score += advance * 18;
+        }
+      }
     }
-    if (wCount > 1) score += (wCount - 1) * 20; // doubled pawn penalty (from black perspective)
-    if (bCount > 1) score -= (bCount - 1) * 20;
   }
   return score;
 }
@@ -478,6 +578,6 @@ export {
   initState, cloneState, generateMoves, makeMove, getLegalMoves,
   getGameStatus, isInCheck, squareAttacked, findKing, filterLegal,
   evaluatePosition, simpleEval, boardToVector, opposite, inBounds,
-  pieceSquareValue,
+  pieceSquareValue, positionKey, insufficientMaterial,
   PIECE_GLYPHS, PIECE_VALUES, SIMPLE_VALUES
 };
